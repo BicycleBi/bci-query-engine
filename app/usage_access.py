@@ -1,6 +1,7 @@
 """Bounded security-metadata reporting. Never reads report or recipient data."""
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from pathlib import Path
 
 from fastapi import HTTPException
 from .analytics import get_analytics_reporting_config
@@ -254,3 +255,22 @@ def get_access_matrix(*, client_key: str, perspective: str, search: str = '', of
         rows.append(row)
     return {'client_key':client_key,'as_of':now,'perspective':perspective,'audience':audience,'rows':rows,
             'total':total,'offset':offset,'limit':50,'has_more':offset+len(subjects)<total}
+
+
+_MATRIX_SQL = Path(__file__).with_name("access_matrix.sql").read_text(encoding="utf-8")
+
+
+def get_security_access_view(*, client_key: str, perspective: str, search: str,
+                             offset: int, audience: str) -> dict:
+    """Project the selected perspective within the server-authorized audience."""
+    config = get_analytics_reporting_config(client_key)
+    if perspective not in {"users", "artifacts", "roles", "groups"} or audience not in config.audiences:
+        raise ValueError("Invalid Security Access view")
+    if len(search) > 100 or not 0 <= offset <= 100000:
+        raise ValueError("Invalid Security Access query bounds")
+    params = {"client": client_key, "admin_role": config.admin_role, "perspective": perspective,
+              "audience": audience, "search": search.strip().lower(), "offset": offset}
+    with get_metadata_conn() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout = '10s'")
+        return conn.execute(_MATRIX_SQL, params).fetchone()[0]

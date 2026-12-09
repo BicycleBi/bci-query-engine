@@ -203,7 +203,7 @@ def test_generic_client_reporter_is_forced_to_its_client_audience(monkeypatch, c
     client = TestClient(main.app)
     for requested in ('all', client_key, 'bicycle'):
         captured = []
-        monkeypatch.setattr(main, 'get_access_matrix',
+        monkeypatch.setattr(main, 'get_security_access_view',
                             lambda **kw: captured.append(kw) or {'rows': [], 'audience': kw['audience']})
         response = client.get(f'/artifacts/{client_key}/usage-monitoring-dashboard/access-summary',
             params={'perspective': 'users', 'audience': requested},
@@ -295,16 +295,16 @@ def test_access_matrix_no_assignments_remain_visible_and_paginate(monkeypatch):
 def test_matrix_route_keeps_exact_reporting_authorization(monkeypatch):
     main = _load_main(monkeypatch)
     monkeypatch.setattr(main,'require_analytics_reporting_access',lambda *a: (_ for _ in ()).throw(HTTPException(403,'Denied')))
-    monkeypatch.setattr(main,'get_access_matrix',lambda **kw: pytest.fail('unauthorized matrix query'))
+    monkeypatch.setattr(main,'get_security_access_view',lambda **kw: pytest.fail('unauthorized matrix query'))
     assert TestClient(main.app).get('/artifacts/srp/usage-monitoring-dashboard/access-summary?perspective=artifacts',headers=_auth_headers(_token("srp"))).status_code==403
 
 
-@pytest.mark.parametrize('perspective',['users','artifacts'])
+@pytest.mark.parametrize('perspective',['users','artifacts','roles','groups'])
 def test_matrix_route_forwards_perspective_and_literal_search(monkeypatch,perspective):
     main=_load_main(monkeypatch)
     monkeypatch.setattr(main,'require_analytics_reporting_access',lambda *args: True)
     captured=[]
-    monkeypatch.setattr(main,'get_access_matrix',lambda **kw: captured.append(kw) or {'rows':[]})
+    monkeypatch.setattr(main,'get_security_access_view',lambda **kw: captured.append(kw) or {'rows':[]})
     response=TestClient(main.app).get('/artifacts/srp/usage-monitoring-dashboard/access-summary',params={'perspective':perspective,'search':"synthetic_%'",'offset':50},headers=_auth_headers(_token('srp')))
     assert response.status_code==200 and response.headers['cache-control']=='no-store'
     assert captured==[{'client_key':'srp','perspective':perspective,'search':"synthetic_%'",'offset':50,'audience':'all'}]
@@ -373,7 +373,7 @@ def test_corporate_viewer_is_forced_to_srp_audience(monkeypatch, requested):
     main=_load_main(monkeypatch)
     monkeypatch.setattr(main,'require_analytics_reporting_access',lambda *args: False)
     captured=[]
-    monkeypatch.setattr(main,'get_access_matrix',lambda **kw: captured.append(kw) or {'rows':[], 'audience':kw['audience']})
+    monkeypatch.setattr(main,'get_security_access_view',lambda **kw: captured.append(kw) or {'rows':[], 'audience':kw['audience']})
     response=TestClient(main.app).get('/artifacts/srp/usage-monitoring-dashboard/access-summary',
         params={'perspective':'users','audience':requested},headers=_auth_headers(_token('srp')))
     assert response.status_code==200
@@ -384,7 +384,7 @@ def test_corporate_viewer_is_forced_to_srp_audience(monkeypatch, requested):
 def test_bicycle_admin_keeps_all_access_audiences(monkeypatch):
     main=_load_main(monkeypatch)
     monkeypatch.setattr(main,'require_analytics_reporting_access',lambda *args: True)
-    monkeypatch.setattr(main,'get_access_matrix',lambda **kw: {'rows':[], 'audience':kw['audience']})
+    monkeypatch.setattr(main,'get_security_access_view',lambda **kw: {'rows':[], 'audience':kw['audience']})
     response=TestClient(main.app).get('/artifacts/srp/usage-monitoring-dashboard/access-summary',
         params={'perspective':'artifacts','audience':'bicycle'},headers=_auth_headers(_token('srp')))
     assert response.status_code==200

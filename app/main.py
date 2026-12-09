@@ -88,6 +88,7 @@ from .monitoring import (
 from .usage_access import (
     get_access_summary,
     get_access_matrix,
+    get_security_access_view,
     get_home_artifact_keys,
     require_analytics_reporting_access,
 )
@@ -623,7 +624,7 @@ def access_summary(
     config = get_analytics_reporting_config(client_key)
     if audience not in config.audiences:
         raise HTTPException(400, "Invalid access audience")
-    if perspective not in {"", "users", "artifacts"}:
+    if perspective not in {"", "users", "artifacts", "roles", "groups"}:
         raise HTTPException(400, "Invalid access perspective")
     is_bicycle_admin = require_analytics_reporting_access(identity, client_key, "access")
     effective_audience = audience if is_bicycle_admin else client_key
@@ -636,6 +637,9 @@ def access_summary(
             copied = get_copied_report('access-' + perspective, search=search, offset=offset)
         if copied is not None:
             result = copied
+        elif perspective and artifact_key == "usage-monitoring-dashboard":
+            result = get_security_access_view(client_key=client_key, perspective=perspective,
+                                              search=search, offset=offset, audience=effective_audience)
         elif perspective:
             result = get_access_matrix(client_key=client_key, perspective=perspective, search=search, offset=offset, audience=effective_audience)
         else:
