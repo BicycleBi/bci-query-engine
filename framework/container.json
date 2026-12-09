@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "image": "bci-query-engine:{source_commit}",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile",
+  "checks": []
+}
