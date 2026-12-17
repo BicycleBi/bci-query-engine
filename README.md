@@ -392,6 +392,16 @@ requests that were not prewarmed rebuild lazily inside the new generation; the
 previous generation is then cleanup-only and is never an availability
 dependency.
 
+A prewarm-swap policy can set `bind_freshness` to true. Each query key then
+includes the artifact freshness timestamp. If it is unavailable, the engine
+bypasses the cache. Prewarm callers supply a timezone-aware `expected_freshness`.
+A superseded build cannot replace a newer generation. Bound queries may declare
+a database statement timeout of 1–120 seconds through
+`{view_name}_query_timeout_seconds()`. Use `set_filter_keys` only for top-level
+string lists whose order and duplicates have no meaning. Normalisation applies
+only to the cache key. SQL receives the original request and the existing
+authorization and sharing rules still apply.
+
 ## Artifact static assets
 
 Database-hosted web artifacts may publish immutable package-owned assets at:

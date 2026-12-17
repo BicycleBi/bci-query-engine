@@ -936,7 +936,7 @@ def _artifact_query_cache_policy(data, view_name: str, default_ttl_seconds: int)
         policy = json.loads(policy)
     if not isinstance(policy, dict):
         raise ValueError("Artifact query cache policy must be a JSON object")
-    if set(policy) - {"refresh_mode", "ttl_seconds"}:
+    if set(policy) - {"refresh_mode", "ttl_seconds", "bind_freshness", "set_filter_keys"}:
         raise ValueError("Artifact query cache policy contains unsupported fields")
     refresh_mode = str(policy.get("refresh_mode") or "").strip().lower()
     ttl_seconds = policy.get("ttl_seconds")
@@ -946,7 +946,35 @@ def _artifact_query_cache_policy(data, view_name: str, default_ttl_seconds: int)
         raise ValueError("Artifact query cache TTL must be a non-negative integer")
     if refresh_mode == "prewarm_swap" and ttl_seconds != 0:
         raise ValueError("Prewarm-swap query caches must use a zero (persistent) TTL")
-    return {"refresh_mode": refresh_mode, "ttl_seconds": ttl_seconds}
+    bind_freshness = policy.get("bind_freshness", False)
+    if not isinstance(bind_freshness, bool) or (bind_freshness and refresh_mode != "prewarm_swap"):
+        raise ValueError("Freshness binding requires prewarm-swap query caching")
+    set_filter_keys = policy.get("set_filter_keys", [])
+    if not isinstance(set_filter_keys, list) or not all(
+        isinstance(key, str) and key for key in set_filter_keys
+    ):
+        raise ValueError("Artifact query cache set filter keys must be a list of strings")
+    return {"refresh_mode": refresh_mode, "ttl_seconds": ttl_seconds,
+            "bind_freshness": bind_freshness, "set_filter_keys": set_filter_keys}
+
+
+def _canonical_cache_query(query, policy):
+    result = query.copy()
+    for key in policy.get("set_filter_keys", ()):
+        values = query.get(key)
+        if isinstance(values, list) and all(isinstance(value, str) for value in values):
+            result[key] = sorted(set(values))
+    return result
+
+
+def _apply_artifact_query_timeout(data, view_name: str) -> None:
+    timeout_function = _safe_view_name(f"{view_name}_query_timeout_seconds")
+    if data.execute("SELECT to_regprocedure(%s)", (f"{timeout_function}()",)).fetchone()[0] is None:
+        return
+    seconds = data.execute(f"SELECT {timeout_function}()").fetchone()[0]  # noqa: S608
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 120:
+        raise ValueError("Artifact query timeout must be an integer from 1 to 120 seconds")
+    data.execute("SELECT set_config('statement_timeout', %s, true)", (f"{seconds}s",))
 
 
 def _query_cache_type(generation: Optional[str]) -> str:
@@ -1069,11 +1097,14 @@ def execute_artifact_query(
                 cache = None
         freshness = (
             None
-            if policy["refresh_mode"] == "prewarm_swap"
+            if policy["refresh_mode"] == "prewarm_swap" and not policy.get("bind_freshness")
             else _artifact_cache_freshness_timestamp(data, client_key, artifact_key)
         )
+        if policy.get("bind_freshness") and not freshness:
+            # Never read or write a shared entry without the declared freshness key.
+            cache = None
         cache_params = _artifact_query_cache_params(
-            query=query,
+            query=_canonical_cache_query(query, policy),
             freshness=freshness,
             cache_scope=cache_scope,
             authenticated_subject=authenticated_subject,
@@ -1091,6 +1122,8 @@ def execute_artifact_query(
                 cache = None
 
         try:
+            if policy.get("bind_freshness"):
+                _apply_artifact_query_timeout(data, view_name)
             result = _execute_artifact_query_contract(data, view_name, serialized_query)
         except ValueError as exc:
             if str(exc) == "Artifact has no database query contract":
@@ -1162,6 +1195,7 @@ def prewarm_artifact_query_cache(
     artifact_key: str,
     *,
     queries: list[dict[str, Any]],
+    expected_freshness: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Rebuild the exact shared Redis entries declared by an artifact contract."""
     if not queries or len(queries) > 16:
@@ -1186,21 +1220,38 @@ def prewarm_artifact_query_cache(
 
     entries: list[tuple[str, Any]] = []
     with get_data_conn() as data:
+        if expected_freshness is not None:
+            data.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         _set_authorization_context(data, client_key, None, None)
         policy = _artifact_query_cache_policy(data, view_name, cache_settings.ttl_seconds)
+        bind_freshness = policy.get("bind_freshness", False)
+        if bind_freshness != (expected_freshness is not None):
+            raise ValueError("Expected freshness is required only for a bound query cache")
         generation = uuid.uuid4().hex if policy["refresh_mode"] == "prewarm_swap" else None
         freshness = (
             None
-            if policy["refresh_mode"] == "prewarm_swap"
+            if policy["refresh_mode"] == "prewarm_swap" and not bind_freshness
             else _artifact_cache_freshness_timestamp(data, client_key, artifact_key)
         )
+        if bind_freshness:
+            superseded = {
+                "client_key": client_key,
+                "artifact_key": artifact_key,
+                "status": "superseded",
+                "entry_count": 0,
+                "refresh_mode": policy["refresh_mode"],
+            }
+            if freshness is None or datetime.fromisoformat(freshness) != expected_freshness:
+                return superseded
+            previous_generation = cache.get_query_generation(client_key, artifact_key)
+            _apply_artifact_query_timeout(data, view_name)
         for serialized_query, query in serialized_queries:
             cache_scope = _artifact_query_cache_scope(data, view_name, serialized_query)
             if cache_scope != "shared":
                 raise ValueError("Artifact query cache prewarm accepts only shared query contracts")
             result = _execute_artifact_query_contract(data, view_name, serialized_query)
             cache_params = _artifact_query_cache_params(
-                query=query,
+                query=_canonical_cache_query(query, policy),
                 freshness=freshness,
                 cache_scope="shared",
             )
@@ -1208,6 +1259,12 @@ def prewarm_artifact_query_cache(
                 client_key, artifact_key, _query_cache_type(generation), cache_params
             )
             entries.append((cache_key, result))
+
+    if bind_freshness:
+        with get_data_conn() as data:
+            current_freshness = _artifact_cache_freshness_timestamp(data, client_key, artifact_key)
+        if current_freshness != freshness:
+            return superseded
 
     if policy["refresh_mode"] == "prewarm_swap":
         candidate_pattern = (
@@ -1225,9 +1282,19 @@ def prewarm_artifact_query_cache(
         # Do not delete a fully written candidate when activation has an
         # ambiguous network outcome: GETSET may have succeeded before its
         # response was lost. In either outcome a complete generation remains.
-        previous_generation = cache.activate_query_generation(
-            client_key, artifact_key, generation
-        )
+        if bind_freshness:
+            if not cache.activate_query_generation_if_current(
+                client_key, artifact_key, generation, previous_generation
+            ):
+                try:
+                    cache.invalidate_pattern(candidate_pattern)
+                except Exception:
+                    pass
+                return superseded
+        else:
+            previous_generation = cache.activate_query_generation(
+                client_key, artifact_key, generation
+            )
         # Cleanup is deliberately after the single-key activation boundary.
         # A cleanup failure wastes space but cannot make the active generation stale.
         try:

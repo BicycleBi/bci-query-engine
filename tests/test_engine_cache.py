@@ -786,3 +786,84 @@ def test_generic_analytics_roles_bind_to_transaction_without_srp_names(monkeypat
     assert data.platform_admin_roles == ["rfdev_admin"]
     assert data.platform_corporate_roles == ["rfdev_analytics"]
     assert data.authorized_roles == ['["rfdev_admin"]']
+
+
+@pytest.fixture
+def bound_query(monkeypatch):
+    policy = {"refresh_mode": "prewarm_swap", "ttl_seconds": 0,
+              "bind_freshness": True, "set_filter_keys": ["facilities", "payers"]}
+    data = FakeQueryData(cache_scope="shared", cache_policy=policy,
+                         freshness_timestamp="2026-12-17T10:00:00+00:00")
+    _patch_connections(monkeypatch, data=data)
+    raw_execute = data.execute
+
+    def execute(sql, params=None):
+        if sql.startswith("SET TRANSACTION") or "set_config('statement_timeout'" in sql:
+            return FakeResult(row=("",))
+        if "query_timeout_seconds()" in sql:
+            return FakeResult(row=(55,))
+        return raw_execute(sql, params)
+
+    monkeypatch.setattr(data, "execute", execute)
+    cache = FakeCache(payload=None)
+    cache.generation = "previous"
+    monkeypatch.setattr(cache_module, "get_cache_settings", lambda: cache_module.CacheSettings(enabled=True))
+    monkeypatch.setattr(cache_module, "get_artifact_cache", lambda settings: cache)
+    return data, cache
+
+
+def test_bound_filter_order_and_freshness(bound_query):
+    data, cache = bound_query
+    query = {"operation": "facilityComparison", "facilities": ["B", "A", "B"], "payers": ["2", "1"]}
+    engine.execute_artifact_query("srp", "report", query=query)
+    assert json.loads(data.query_payloads[0]) == query
+    engine.execute_artifact_query("srp", "report", query=dict(query, facilities=["A", "B"], payers=["1", "2"]))
+    assert cache.set_calls[0][0] == cache.set_calls[1][0]
+    data.freshness_timestamp = "2026-12-17T10:01:00+00:00"
+    engine.execute_artifact_query("srp", "report", query=query)
+    assert cache.set_calls[-1][0] != cache.set_calls[0][0]
+    data.freshness_timestamp = None
+    cache.payload = {"stale": True}
+    assert engine.execute_artifact_query("srp", "report", query=query) == data.result
+    assert len(cache.set_calls) == 3
+
+
+@pytest.mark.parametrize("field,value", [("unknown", True), ("bind_freshness", "yes"),
+                                         ("set_filter_keys", ["facilities", 1])])
+def test_invalid_bound_contract_stays_rejected(bound_query, field, value):
+    data, cache = bound_query
+    data.cache_policy[field] = value
+    with pytest.raises(ValueError):
+        engine.execute_artifact_query("srp", "report", query={})
+    assert not cache.set_calls
+
+
+@pytest.mark.parametrize("current", [True, False])
+def test_bound_prewarm_competing_generation(bound_query, monkeypatch, current):
+    data, cache = bound_query
+    def swap(client, artifact, generation, previous):
+        assert previous == "previous"
+        if current:
+            cache.generation = generation
+        return current
+    monkeypatch.setattr(cache, "activate_query_generation_if_current", swap, raising=False)
+    args = {"queries": [{"operation": "snapshot"}]}
+    with pytest.raises(ValueError):
+        engine.prewarm_artifact_query_cache("srp", "report", **args)
+    result = engine.prewarm_artifact_query_cache(
+        "srp", "report", expected_freshness=datetime.fromisoformat(data.freshness_timestamp), **args)
+    assert result["status"] == ("prewarmed" if current else "superseded")
+    assert (cache.generation != "previous") == current
+    assert len(cache.set_calls) == 1
+    if current:
+        engine.execute_artifact_query("srp", "report", query=args["queries"][0])
+        assert cache.set_calls[0][0] == cache.set_calls[1][0]
+
+
+def test_superseded_load_never_publishes(bound_query):
+    data, cache = bound_query
+    result = engine.prewarm_artifact_query_cache(
+        "srp", "report", expected_freshness=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        queries=[{"operation": "snapshot"}])
+    assert result["status"] == "superseded"
+    assert not cache.set_calls
